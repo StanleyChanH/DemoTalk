@@ -1,4 +1,4 @@
-"""FastAPI 后端入口：纯 WebSocket 实时语音助手 API（/ws + /healthz）。
+"""FastAPI 后端入口：纯 WebSocket 实时语音助手 API（/ws + /healthz + /mcp/status）。
 
 前后端分离架构：前端由独立的 nginx 容器提供静态资源，浏览器**直连**本服务 /ws
 （前端通过 DEMOTALK_BACKEND_URL 配置后端地址）。本服务不再托管静态前端。
@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 
 from . import config
-from .mcp.config import load_mcp_config as _load_mcp_config
+from .mcp.config import McpConfigError, load_mcp_config as _load_mcp_config
 from .mcp.manager import mcp_manager
 from .session import Session
 
@@ -29,7 +29,12 @@ log = logging.getLogger("demotalk")
 @asynccontextmanager
 async def lifespan(app):
     if config.ENABLE_MCP:
-        servers = _load_mcp_config(config.MCP_CONFIG_FILE)
+        try:
+            servers = _load_mcp_config(config.MCP_CONFIG_FILE)
+        except McpConfigError as e:
+            # 配置语法/字段错：禁用 MCP，但不崩主服务（MCP 是可选增强）
+            log.error("MCP 配置错误，已禁用 MCP（主服务不受影响）：%s", e)
+            servers = []
         await mcp_manager.load_all(servers)
     yield
     await mcp_manager.close_all()
@@ -59,6 +64,18 @@ async def healthz():
             "barge_in": config.ENABLE_BARGE_IN,
             "mcp": config.ENABLE_MCP,
             "end_by_voice": config.ENABLE_END_BY_VOICE,
+        }
+    )
+
+
+@app.get("/mcp/status")
+async def mcp_status():
+    """MCP 接入状态：每 server 的连接结果（connected/failed）+ 工具名 + 失败原因。"""
+    return JSONResponse(
+        {
+            "enabled": config.ENABLE_MCP,
+            "has_tools": mcp_manager.has_tools(),
+            "servers": mcp_manager.statuses(),
         }
     )
 

@@ -100,3 +100,41 @@ def test_clear_by_source_after_register_into():
     m.register_into(r)
     r.clear_by_source("mcp")
     assert set(r.sources()) == {"builtin1"}
+
+
+# --- 状态记录：statuses() 反映每 server 连接结果（供 /mcp/status）---
+
+async def test_statuses_reflect_connected_and_failed():
+    m = McpManager()
+    t1 = MagicMock(); t1.name = "tA"; t1.description = "dA"; t1.inputSchema = {"type": "object", "properties": {}}
+    configs = [
+        ServerConfig(name="bad", type="sse", url="u1"),
+        ServerConfig(name="good", type="sse", url="u2"),
+    ]
+    def make(cfg):
+        return _fake_client(cfg.name, [t1], fail_connect=(cfg.name == "bad"))
+    m._make_client = make
+    await m.load_all(configs)
+
+    st = m.statuses()
+    assert len(st) == 2
+    by_name = {s["name"]: s for s in st}
+    # 失败的 server
+    assert by_name["bad"]["status"] == "failed"
+    assert by_name["bad"]["type"] == "sse"
+    assert "boom" in by_name["bad"]["error"]
+    assert by_name["bad"]["tools"] == []
+    # 成功的 server
+    assert by_name["good"]["status"] == "connected"
+    assert by_name["good"]["tools"] == ["tA"]
+    assert by_name["good"]["error"] is None
+
+
+async def test_statuses_empty_after_close():
+    m = McpManager()
+    c = _fake_client("s", [])
+    m._make_client = lambda cfg: c
+    await m.load_all([ServerConfig(name="s", type="sse", url="u")])
+    assert len(m.statuses()) == 1
+    await m.close_all()
+    assert m.statuses() == []

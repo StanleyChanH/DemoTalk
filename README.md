@@ -186,7 +186,7 @@ server {
 | `MAX_TOOL_CALLS_PER_TURN` | `3` | 每轮工具调用上限 |
 | `ENABLE_END_BY_VOICE` | `true` | 是否启用「语义结束」（说再见等由 LLM 调 `end_conversation` 结束） |
 | `ENABLE_MCP` | `true` | 是否启用 MCP（外部工具服务器） |
-| `MCP_CONFIG_FILE` | `mcp.json` | MCP 配置文件路径（mcpServers 格式） |
+| `MCP_CONFIG_FILE` | `mcp.json` | MCP 配置文件路径（mcpServers 格式）；配错会在 `/mcp/status` 与启动日志报错 |
 | `ENABLE_LATENCY_METRIC` | `true` | 每轮首包下发端到端延迟埋点（total/tts_first/llm_ttft ms） |
 | `ENABLE_COMMA_SPLIT` | `true` | 句子切分含逗号/冒号，更早喂 TTS（false 退回仅句末标点） |
 | `SENTENCE_SPLIT_MAX_LEN` | `12` | 无标点时累积到此字数也强制喂 TTS（0=禁用） |
@@ -288,18 +288,35 @@ DemoTalk/
 
 DemoTalk 可作为 MCP client 连接外部 MCP server，把 server 的工具暴露给 LLM。MCP 工具与视觉 `take_photo` 共存，复用同一 tool-calling 循环。
 
-配置文件 `backend/mcp.json`（标准 `mcpServers` 格式），支持 SSE 与 stdio：
+配置文件 `backend/mcp.json`（标准 `mcpServers` 格式），支持 SSE / streamable_http / stdio（前两者填 `url`，stdio 填 `command`）：
 
 ```json
 {
   "mcpServers": {
     "howtocook-mcp": { "type": "sse", "url": "https://..." },
+    "remote-mcp":    { "type": "streamable_http", "url": "https://.../mcp" },
     "some-local":    { "type": "stdio", "command": "npx", "args": ["-y", "x"], "env": {} }
   }
 }
 ```
 
 启动时进程级加载所有 server（`McpManager.load_all`），连接失败的 server 跳过（不影响其他与主服务）。`ENABLE_MCP=false` 可关闭。
+
+### 接入步骤
+
+1. 编辑 `backend/mcp.json`，在 `mcpServers` 下加一项（SSE / streamable_http 填 `url`，stdio 填 `command`/`args`/`env`）。
+2. 确认 `.env` 的 `ENABLE_MCP=true`（默认即开）。
+3. 重启后端生效（加载只在启动时做一次）：`docker compose restart backend`，或本地重启 uvicorn。
+4. 验证连接：`curl -s http://localhost:8000/mcp/status`，或看后端启动日志里每个 server 的连接结果。
+
+> 配置写错（JSON 语法、`type` 非 `sse`/`stdio`、缺必填字段）会在启动日志打 `ERROR ... MCP 配置错误` 并禁用 MCP，但**不影响主服务**（语音对话照常）。
+
+### 连接失败排查
+
+- `GET /mcp/status` 返回每个 server 的 `status`（`connected`/`failed`）、`tools`（已注册工具名）、`error`（失败原因）。
+- 单个 server 连接失败会被跳过，不阻塞其他 server，也不影响 STT/LLM/TTS 主链路。
+- 配置文件路径错误（`MCP_CONFIG_FILE`）会在启动日志 warning 指明尝试解析的绝对路径。
+- 端点 `has_tools=false` 时，前端设置面板的「MCP 工具」开关会自动置灰（`mcp_available` 下发）。
 
 ## 常见问题
 

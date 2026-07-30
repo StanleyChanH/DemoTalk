@@ -1,4 +1,4 @@
-"""McpClient：连接单个 MCP server（SSE 或 stdio），暴露 list_tools / call_tool。"""
+"""McpClient：连接单个 MCP server（SSE / streamable_http / stdio），暴露 list_tools / call_tool。"""
 from __future__ import annotations
 
 import logging
@@ -7,6 +7,7 @@ from contextlib import AsyncExitStack
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.streamable_http import streamable_http_client
 
 from .config import ServerConfig
 
@@ -21,10 +22,15 @@ class McpClient:
 
     async def connect(self) -> None:
         """建立连接并 initialize。失败抛异常（由 manager 捕获跳过）。"""
-        if self.config.type == "sse":
+        if self.config.type in ("sse", "streamable_http"):
             if not self.config.url:
                 raise ValueError(f"MCP server {self.config.name} 缺 url")
-            read, write = await self._stack.enter_async_context(sse_client(self.config.url))
+            if self.config.type == "sse":
+                streams = await self._stack.enter_async_context(sse_client(self.config.url))
+            else:
+                streams = await self._stack.enter_async_context(streamable_http_client(self.config.url))
+            # sse 返回 (read, write)；streamable_http 返回 (read, write, get_session_id)，取前两项
+            read, write = streams[0], streams[1]
         elif self.config.type == "stdio":
             if not self.config.command:
                 raise ValueError(f"MCP server {self.config.name} 缺 command")
