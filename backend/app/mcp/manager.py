@@ -5,15 +5,26 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from dataclasses import dataclass, field
 
+from .. import config
 from ..tools.registry import ToolRegistry
 from .adapter import McpToolAdapter
 from .client import McpClient
 from .config import ServerConfig
 
 log = logging.getLogger("demotalk.mcp")
+
+# /mcp/status 的 error 字段脱敏：剥离 URL（SSE/streamable_http 的连接异常常嵌完整 URL，
+# 而部分部署的 URL 路径段即访问凭证，不能经无鉴权端点回显）
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def _sanitize_error(e: BaseException) -> str:
+    return _URL_RE.sub("[url]", str(e))[:300]
 
 
 @dataclass
@@ -38,31 +49,61 @@ class McpManager:
         return McpClient(cfg)
 
     async def load_all(self, configs: list[ServerConfig]) -> None:
-        """连所有 server；单个失败跳过（记为 failed），不影响其他。"""
+        """并行连所有 server；单个失败/超时跳过（记为 failed），不影响其他。
+
+        每 server 整体限时 MCP_CONNECT_TIMEOUT（连接+initialize+枚举工具），
+        避免单个不回包的 server 卡死服务启动。
+        """
         self._statuses = []
-        for cfg in configs:
-            client = self._make_client(cfg)
-            try:
-                await client.connect()
-                tools = await client.list_tools()
-            except Exception as e:
-                log.warning("MCP server %s 连接失败，跳过：%s", cfg.name, e)
-                self._statuses.append(
-                    ServerStatus(cfg.name, cfg.type, "failed", error=str(e))
-                )
-                try:
-                    await client.close()
-                except Exception:
-                    pass
-                continue
-            tool_names = [t.name for t in tools]
-            self._clients.append(client)
-            for t in tools:
-                self._adapters.append(McpToolAdapter(t, client))
-            self._statuses.append(
-                ServerStatus(cfg.name, cfg.type, "connected", tools=tool_names)
+        results = await asyncio.gather(
+            *(self._load_one(cfg) for cfg in configs),
+            return_exceptions=False,
+        )
+        for clients_adapters_status in results:
+            clients, adapters, status = clients_adapters_status
+            if status.status == "connected":
+                self._clients.extend(clients)
+                self._adapters.extend(adapters)
+            self._statuses.append(status)
+
+    async def _load_one(
+        self, cfg: ServerConfig
+    ) -> tuple[list[McpClient], list[McpToolAdapter], "ServerStatus"]:
+        """连接单个 server（带整体超时）。失败返回空连接列表 + failed 状态。"""
+        client = self._make_client(cfg)
+        try:
+            clients, adapters, tools = await asyncio.wait_for(
+                self._connect_one(client, cfg), timeout=config.MCP_CONNECT_TIMEOUT
             )
-            log.info("MCP server %s 注册了 %d 个工具", cfg.name, len(tools))
+            return clients, adapters, ServerStatus(cfg.name, cfg.type, "connected", tools=tools)
+        except (asyncio.TimeoutError, TimeoutError):
+            log.warning("MCP server %s 连接超时（>%ss），跳过", cfg.name, config.MCP_CONNECT_TIMEOUT)
+            await self._safe_close(client)
+            return [], [], ServerStatus(
+                cfg.name, cfg.type, "failed",
+                error=f"连接超时（>{config.MCP_CONNECT_TIMEOUT}s）",
+            )
+        except Exception as e:
+            log.warning("MCP server %s 连接失败，跳过：%s", cfg.name, _sanitize_error(e))
+            await self._safe_close(client)
+            return [], [], ServerStatus(cfg.name, cfg.type, "failed", error=_sanitize_error(e))
+
+    async def _connect_one(
+        self, client: McpClient, cfg: ServerConfig
+    ) -> tuple[list[McpClient], list[McpToolAdapter], list[str]]:
+        await client.connect()
+        tools = await client.list_tools()
+        tool_names = [t.name for t in tools]
+        adapters = [McpToolAdapter(t, client) for t in tools]
+        log.info("MCP server %s 注册了 %d 个工具", cfg.name, len(tools))
+        return [client], adapters, tool_names
+
+    @staticmethod
+    async def _safe_close(client: McpClient) -> None:
+        try:
+            await client.close()
+        except Exception:
+            log.debug("MCP client 关闭异常", exc_info=True)
 
     def register_into(self, registry: ToolRegistry) -> None:
         """把所有 adapter 注册进给定 registry（每 session 调一次），标记来源 mcp。
