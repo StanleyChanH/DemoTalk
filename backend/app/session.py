@@ -377,6 +377,7 @@ class Session:
                     elif event["type"] == "done":
                         tool_calls = event.get("tool_calls", [])
                 if not active():
+                    self._flush_tool_placeholders(tool_calls, set())
                     tts.cancel()
                     return
                 if buffer.strip() and active():
@@ -387,9 +388,13 @@ class Session:
                     if active():
                         tts.finish()
                     break  # finish_reason=stop
-                # 执行本轮所有 tool_calls
+                # 执行本轮所有 tool_calls。answered 记录已应答的 call_id；
+                # 被打断（not active）提前返回时必须为未应答项补占位，否则悬空
+                # tool_calls 会让后续轮次的 LLM 调用连续 400（详见 LLMService.add_user 兜底）。
+                answered: set[str] = set()
                 for tc in tool_calls:
                     if not active():
+                        self._flush_tool_placeholders(tool_calls, answered)
                         tts.cancel()
                         return
                     call_id = tc.get("id", "")
@@ -410,7 +415,9 @@ class Session:
                     # 始终补上 tool result：astream_once 已 append assistant(tool_calls)，
                     # 必须紧跟 tool 响应，否则下次 API 调用会因 tool_calls 无响应报错。
                     self.llm.add_tool(call_id, result.to_message_content())
+                    answered.add(call_id)
                     if not active():
+                        self._flush_tool_placeholders(tool_calls, answered)
                         tts.cancel()
                         return
                 # end_conversation 已请求结束：不再调 LLM，让告别语 TTS 自然播完
@@ -437,7 +444,30 @@ class Session:
                     pass
             await self._set_state("listening")
 
+    def _flush_tool_placeholders(self, tool_calls: list[dict], answered: set[str]) -> None:
+        """为被打断时尚未应答的 tool_calls 补占位 tool 响应。
+
+        astream_once 已把 assistant(tool_calls) 追加进 LLM 历史，每项都必须紧跟 tool
+        响应，否则下次 LLM 请求 400；占位文案让模型知道该工具被用户打断未执行。
+        （LLMService.add_user 另有兜底 flush + add_tool 去重，覆盖慢工具迟到结果的竞态。）
+        """
+        for tc in tool_calls:
+            cid = tc.get("id", "")
+            if cid and cid not in answered:
+                self.llm.add_tool(cid, [{"type": "text", "text": "(本轮被用户打断，工具未完成执行)"}])
+
     async def _barge_in(self) -> None:
+        if self._ending:
+            # 收尾期打断：告别语 TTS 已被取消，其 tts_end 回调不会再触发（source 判定
+            # 丢弃），conversation_end 将永不发出；而 _ending 会阻断后续所有输入与空闲
+            # 看门狗——不处理会话会永久僵死。直接跳到结束流程收尾。
+            log.info("barge-in（收尾期）：跳过告别语，直接结束会话")
+            if self.tts is not None:
+                self.tts.cancel()
+                self.tts = None
+            await self._send({"type": "cancel_playback"})
+            await self._end_conversation_close()
+            return
         log.info("barge-in：打断当前 TTS")
         self._current_turn += 1  # 使正在进行的轮次失效
         self._last_activity = time.monotonic()  # 打断也算用户活动，刷新空闲计时

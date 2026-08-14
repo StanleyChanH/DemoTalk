@@ -17,13 +17,24 @@ from . import config
 
 log = logging.getLogger("demotalk.llm")
 
+# 进程级共享客户端：httpx 连接池跨会话复用，避免每条 WS 连接的首轮 LLM 请求
+# 多付一次 TCP+TLS 握手（单 uvicorn 进程单事件循环下共享是官方推荐用法）。
+_shared_client: AsyncOpenAI | None = None
 
-class LLMService:
-    def __init__(self) -> None:
-        self._client = AsyncOpenAI(
+
+def shared_client() -> AsyncOpenAI:
+    global _shared_client
+    if _shared_client is None:
+        _shared_client = AsyncOpenAI(
             api_key=config.DASHSCOPE_API_KEY,
             base_url=config.LLM_BASE_URL,
         )
+    return _shared_client
+
+
+class LLMService:
+    def __init__(self) -> None:
+        self._client = shared_client()
         self._history: list[dict] = [
             {"role": "system", "content": config.LLM_SYSTEM_PROMPT}
         ]
@@ -33,10 +44,52 @@ class LLMService:
         return self._history
 
     def add_user(self, text: str) -> None:
+        self._flush_dangling_tool_calls()
         self._history.append({"role": "user", "content": text})
 
     def add_tool(self, call_id: str, content: list[dict]) -> None:
+        """追加 tool 响应。同一 call_id 已有响应时丢弃（barge-in 竞态下，
+        被打断旧轮的迟到结果会插到新轮 user 消息之后，必须防重）。"""
+        if any(
+            m.get("role") == "tool" and m.get("tool_call_id") == call_id
+            for m in self._history
+        ):
+            log.debug("丢弃迟到的重复 tool 响应（call_id=%s，barge-in 竞态）", call_id)
+            return
         self._history.append({"role": "tool", "tool_call_id": call_id, "content": content})
+
+    def _flush_dangling_tool_calls(self) -> None:
+        """最后一个 assistant(tool_calls) 存在未应答项（轮次被打断）时补占位 tool 消息。
+
+        OpenAI 兼容接口要求 tool_calls 后必须紧跟 tool 响应，否则整次请求 400；
+        不补会导致被打断后的连续多轮全部失败（直到历史裁剪滚出该消息）。
+
+        扫描时倒序跳过尾部已应答的 tool 消息再找 assistant：多 tool_calls 部分
+        应答（tail 是 tool(tc1)、tc2 仍在执行）而旧轮挂起在工具 await 中被打断时，
+        仅看 history[-1] 会漏判——此时新轮 add_user 已入列，悬空无法再被补上。
+        """
+        if not self._history:
+            return
+        last_assistant: dict | None = None
+        for msg in reversed(self._history):
+            if msg.get("role") != "assistant":
+                continue  # 跳过尾部的 tool / user / system 消息
+            last_assistant = msg
+            break
+        if last_assistant is None or not last_assistant.get("tool_calls"):
+            return
+        answered = {
+            m.get("tool_call_id") for m in self._history if m.get("role") == "tool"
+        }
+        for tc in last_assistant["tool_calls"]:
+            cid = tc.get("id", "")
+            if cid and cid not in answered:
+                log.info("补占位 tool 响应（call_id=%s，上轮被打断）", cid)
+                self._history.append({
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "content": [{"type": "text", "text": "(上一轮被用户打断，工具未完成执行)"}],
+                })
 
     def reset(self) -> None:
         self._history = [{"role": "system", "content": config.LLM_SYSTEM_PROMPT}]
@@ -103,7 +156,23 @@ class LLMService:
         sys_msgs = [m for m in self._history if m["role"] == "system"]
         convo = [m for m in self._history if m["role"] != "system"]
         keep = config.LLM_HISTORY_TURNS * 2
-        self._history = sys_msgs + convo[-keep:]
+        convo = convo[-keep:]
+        # 裁剪边界修复：不能把 assistant(tool_calls) 与其 tool 响应切开，否则 API 400。
+        while convo and convo[0].get("role") == "tool":
+            convo.pop(0)  # 孤儿 tool 响应（其 assistant 已被裁掉）
+        if convo and convo[0].get("role") == "assistant" and convo[0].get("tool_calls"):
+            answered = {m.get("tool_call_id") for m in convo if m.get("role") == "tool"}
+            patches = [
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.get("id", ""),
+                    "content": [{"type": "text", "text": "(历史裁剪，工具结果已省略)"}],
+                }
+                for tc in convo[0]["tool_calls"]
+                if tc.get("id", "") not in answered
+            ]
+            convo = [convo[0], *patches, *convo[1:]]
+        self._history = sys_msgs + convo
 
     # ---- 旧接口（selftest Phase 1 用）----
     async def astream(self, user_text: str) -> AsyncIterator[str]:
