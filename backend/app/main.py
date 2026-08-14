@@ -26,6 +26,28 @@ logging.basicConfig(
 )
 log = logging.getLogger("demotalk")
 
+
+def _origin_allowed(origin: str) -> bool:
+    """/ws 的浏览器 Origin 校验。
+
+    - WS_ALLOWED_ORIGINS 非空：精确匹配白名单（逗号分隔）。
+    - 留空（默认）：放行 localhost / 127.0.0.1 / [::1] 任意端口的本地前端来源。
+    非浏览器客户端（无 Origin 头）不经此校验（selftest / 脚本直连仍可用）。
+    """
+    if not origin:
+        return True
+    allowed = [o.strip() for o in config.WS_ALLOWED_ORIGINS.split(",") if o.strip()]
+    if allowed:
+        return origin in allowed
+    # 默认白名单：本地来源（任意端口）。host 部分已由浏览器小写化。
+    try:
+        from urllib.parse import urlparse
+
+        host = (urlparse(origin).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("localhost", "127.0.0.1", "::1")
+
 @asynccontextmanager
 async def lifespan(app):
     if config.ENABLE_MCP:
@@ -82,6 +104,13 @@ async def mcp_status():
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
+    # Origin 校验：拦截跨站页面发起的 WS 连接（CORS 不约束 WebSocket，必须显式校验）。
+    # 无 Origin 的非浏览器客户端（selftest 等）不受限。
+    origin = ws.headers.get("origin")
+    if origin and not _origin_allowed(origin):
+        log.warning("拒绝来自 %s 的 WebSocket 连接（Origin 不在白名单）", origin)
+        await ws.close(code=1008)  # policy violation
+        return
     await ws.accept()
     loop = asyncio.get_running_loop()
     session = Session(ws, loop)

@@ -103,6 +103,15 @@ ENABLE_END_BY_VOICE: bool = _bool("ENABLE_END_BY_VOICE", True)
 # ---- MCP ----
 ENABLE_MCP: bool = _bool("ENABLE_MCP", True)
 MCP_CONFIG_FILE: str = _get("MCP_CONFIG_FILE", "mcp.json")
+# 单次 MCP 工具调用超时（秒）：SDK 默认永不超时，挂死的工具会永久卡住会话
+MCP_TOOL_TIMEOUT: int = _int("MCP_TOOL_TIMEOUT", 15)
+# 启动时连接单个 MCP server（连接+枚举工具）的超时（秒）
+MCP_CONNECT_TIMEOUT: int = _int("MCP_CONNECT_TIMEOUT", 15)
+
+# ---- WebSocket 来源校验 ----
+# 允许连接 /ws 的浏览器 Origin 白名单（逗号分隔，精确匹配，如 http://localhost:8080）。
+# 留空 = 默认仅放行 localhost / 127.0.0.1 来源（任意端口）；非浏览器客户端（无 Origin 头）不受限。
+WS_ALLOWED_ORIGINS: str = _get("WS_ALLOWED_ORIGINS", "")
 
 # ---- 低延迟优化（参考 speech-to-speech；每项独立开关，可回滚）----
 # 端到端延迟埋点：每轮首包下发 {total_ms, tts_first_ms, llm_ttft_ms} 到前端，量化每次改动收益

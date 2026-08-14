@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "demo-streamable-http": {
+      "type": "streamable_http",
+      "url": "https://mcp.example.com/<your-private-segment>/mcp"
+    },
+    "demo-sse": {
+      "type": "sse",
+      "url": "https://mcp.example.com/<your-private-segment>/sse"
+    }
+  }
+}

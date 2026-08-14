@@ -11,6 +11,9 @@ build/
 .env
 .env.local
 
+# MCP 真实配置（含私有端点 URL，视为凭证，不入库/镜像；用 mcp.json.example 作模板）
+backend/mcp.json
+
 # uv
 .uv-cache/
 

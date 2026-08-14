@@ -22,9 +22,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     uv sync --frozen --no-install-project --no-dev
 
-# 第二步：复制源码（README 供 hatchling 打包读取；mcp.json 运行时需要）
+# 第二步：复制源码（README 供 hatchling 打包读取）
 COPY app/ ./app/
-COPY mcp.json README.md ./
+COPY README.md ./
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
@@ -39,10 +39,9 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# 仅拷运行所需：.venv + 源码 + mcp 配置（不含 tests/scripts/static）
+# 仅拷运行所需：.venv + 源码（不含 tests/scripts/static）
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/app /app/app
-COPY --from=builder /app/mcp.json /app/mcp.json
 
 # 非 root 运行（最小权限）
 RUN groupadd --system --gid 1001 app && \
@@ -56,4 +55,7 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=2).status==200 else 1)"
 
 # 后端纯 WS API：浏览器直连 ws://<host>:8000/ws（生产经前置 TLS 代理成 wss）
+# mcp.json 不再打入镜像（含私有端点 URL，视为凭证）：运行时经 compose volume 挂载到
+# /app/mcp.json 注入（见 docker-compose.yml backend.volumes）。无该文件时 MCP 自动禁用
+# （启动日志 warning 后继续），不影响服务启动。
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
