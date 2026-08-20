@@ -26,6 +26,7 @@ let workletNode = null;
 let playCtx = null;
 let ttsSampleRate = 24000; // 由后端 tts_format 消息告知
 let curState = "idle"; // 当前会话状态（由后端 state 消息同步），供 VAD 回调判断 barge-in / speech_end
+let startErrorHint = null; // 启动失败的处置建议：onclose 据此保留指引，而非覆盖为「连接已断开」
 
 // ---- 视觉（摄像头预览 / 闪光 / 拍照参数）----
 const videoEl = $("#camView");
@@ -161,6 +162,14 @@ function setHint(text) {
 }
 
 // ---- 气泡 ----
+function toolLabel(name) {
+  // 工具名 → 进度提示文案；MCP 工具通常带 mcp_ 前缀（如 mcp_howtocook_search）
+  if (name === "take_photo") return "正在拍照…";
+  if (name === "end_conversation") return "正在结束对话…";
+  const friendly = String(name || "工具").replace(/^mcp_/, "").replace(/_/g, " ");
+  return "正在调用工具 " + friendly + "…";
+}
+
 function addBubble(role, text = "") {
   // 移除欢迎语
   const welcome = $("#welcome");
@@ -270,6 +279,10 @@ function connect() {
   // 未注入则回退同源 /ws（兼容本地同源调试）。
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const wsUrl = window.DEMOTALK_WS_URL || `${proto}://${location.host}/ws`;
+  // https 页面禁止降级 ws://（浏览器会拦混合内容，这里给出可读引导而不是裸失败）
+  if (location.protocol === "https:" && wsUrl.startsWith("ws://")) {
+    throw new Error("当前页面为 https，但 DEMOTALK_WS_URL 指向 ws://（混合内容会被浏览器拦截），请改为 wss:// 地址");
+  }
   ws = new WebSocket(wsUrl);
   ws.binaryType = "arraybuffer";
 
@@ -296,7 +309,7 @@ function connect() {
     stopPlayback();
     btnStart.disabled = false;
     btnStop.disabled = true;
-    setHint("连接已断开");
+      setHint(startErrorHint || "连接已断开");
   };
   ws.onerror = () => { setHint("连接出错"); };
 }
@@ -475,7 +488,11 @@ function handleEvent(obj) {
       addBubble("user", obj.text || "");
       break;
     case "delta":
-      if (!asstEl) startAssistantBubble();
+      if (!asstEl) {
+        startAssistantBubble();
+        setHint(""); // 新回复开始：清除「正在调用工具…」等一次性提示。仅首个 delta 清一次——
+                     // latency_metric 的「首响」在首块音频时才显示，后续 delta 不再触碰 hint
+      }
       asstBuffer += obj.text || "";
       if (!twRAF) twRAF = requestAnimationFrame(twTick);
       break;
@@ -510,7 +527,9 @@ function handleEvent(obj) {
       handleTakePhoto(obj.call_id);
       break;
     case "tool_running":
-      if (obj.tool === "take_photo") setHint("正在拍照…");
+      // 后端对每个工具（含 MCP）都下发 tool_running：给用户进度反馈，
+      // 避免工具执行期（MCP 单次最长 15s）只有「思考中」死寂
+      setHint(toolLabel(obj.tool));
       break;
   }
 }
@@ -621,6 +640,9 @@ function describeStartError(e) {
 
 async function startSession() {
   btnStart.disabled = true;
+  // 用户手势内预建并 resume 播放上下文，避免首块播放前才冷启动
+  ensurePlayCtx();
+  startErrorHint = null;  // 新一次启动：清掉上次的失败指引
   setHint("");
   endingByVoice = false;  // 新会话开始：清除上次语音结束的遗留标志
   suppressPartial = false;  // 新会话开始：清除 partial 抑制的遗留标志
@@ -636,10 +658,12 @@ async function startSession() {
       ws.addEventListener("error", onErr);
     });
     await startAV();
+    startErrorHint = null;  // 启动成功：后续断连走默认文案（防正常结束时残留启动失败提示）
     btnStop.disabled = false;
   } catch (e) {
     const info = describeStartError(e);
     addError(info.title);
+    startErrorHint = info.hint;  // 供 onclose 保留指引（close 事件晚于本 catch 到达）
     setHint(info.hint);
     btnStart.disabled = false;
     try { if (ws) ws.close(); } catch (er) {}

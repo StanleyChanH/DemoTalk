@@ -14,7 +14,7 @@
 # 常用：
 #   docker compose logs -f
 #   docker compose down
-#   docker compose restart
+#   docker compose up -d      # 改完 .env 用这个重建生效（restart 不会重读 .env）
 
 services:
   backend:

@@ -243,6 +243,9 @@ class Session:
     async def _on_partial(self, text: str) -> None:
         if not self._running:
             return
+        # partial 到达即用户在说话：刷新空闲计时。长段陈述无句末停顿时 final 迟迟不来，
+        # 不刷新会被空闲看门狗误判「不需要我了」而在说话中途强行断开
+        self._last_activity = time.monotonic()
         await self._send({"type": "partial", "text": text})
 
     async def _on_final(self, text: str) -> None:
