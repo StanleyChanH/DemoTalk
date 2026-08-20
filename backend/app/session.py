@@ -63,6 +63,7 @@ class Session:
         self.stt = STTService(
             on_partial=self._on_partial,
             on_final=self._on_final,
+            on_fatal=self._on_stt_fatal,
             loop=loop,
         )
         self.llm = LLMService()
@@ -96,6 +97,8 @@ class Session:
         # 回声检测：最近一轮喂给 TTS 的句子（比对参考）；speaking 结束时刻（hangover 窗口）
         self._echo_ref: list[str] = []
         self._speaking_ended_at: float = 0.0
+        # STT 连接已异常断开（fatal 已上报）：幂等标志，防 on_error+on_close 重复发消息
+        self._stt_dead = False
         # 空闲超时：是否启用（会话级，前端 set_flags 可动态覆盖）；最近一次会话活动时刻；watchdog 任务
         self.idle_timeout_enabled = config.ENABLE_IDLE_TIMEOUT
         self._last_activity: float = 0.0
@@ -247,6 +250,18 @@ class Session:
         # 不刷新会被空闲看门狗误判「不需要我了」而在说话中途强行断开
         self._last_activity = time.monotonic()
         await self._send({"type": "partial", "text": text})
+
+    async def _on_stt_fatal(self, reason: str) -> None:
+        """STT 连接异常断开（网络闪断 / 上游踢线）：明确告知用户并给出恢复路径。
+
+        不自动重建（当前版本）：识别通道已死，用户对着失聪的会话继续说话只会更困惑；
+        重开会话即可恢复。置 _stt_dead 幂等（on_error 与 on_close 可能先后都触发）。
+        """
+        if not self._running or self._stt_dead:
+            return
+        self._stt_dead = True
+        log.error("STT 连接异常断开：%s", reason)
+        await self._send({"type": "error", "message": "语音识别连接中断，请点击「结束对话」后重新开始"})
 
     async def _on_final(self, text: str) -> None:
         if not self._running:
@@ -426,6 +441,9 @@ class Session:
                                 tts.feed(sentence)
                                 self._echo_ref.append(sentence)
                                 fed_any = True
+                    elif event["type"] == "error":
+                        # LLM 调用失败：转发友好文案（异常细节已在 llm.py 落日志）
+                        await self._send({"type": "error", "message": event.get("message", "模型调用失败")})
                     elif event["type"] == "done":
                         tool_calls = event.get("tool_calls", [])
                 if not active():
@@ -485,6 +503,11 @@ class Session:
             else:
                 # 达到 MAX_TOOL_CALLS_PER_TURN，强制收尾
                 if active():
+                    if not fed_any:
+                        # 预算耗尽且全程零文本：喂兜底话术，让用户听到失败反馈
+                        # 而非无声结束（feed 后 TTS 正常走完 → tts_end → 回 listening）
+                        tts.feed("抱歉，这个操作我没能完成。")
+                        self._echo_ref.append("抱歉，这个操作我没能完成。")  # 回声检测参考
                     tts.finish()
         except Exception:
             log.exception("_run_turn 异常")
@@ -589,7 +612,11 @@ class Session:
 
     async def _end_conversation_close(self) -> None:
         """语义结束的实际关闭动作：通知前端 + 兜底强制关闭。
-        由 tts_end（有告别语）或 _run_turn 结束分支（无告别语）触发。"""
+        由 tts_end（有告别语）、_run_turn 同步分支（零文本兜底）或收尾期 barge-in 触发。
+        多个来源可能先后到达（如零文本时同步收尾先跑、TTS worker 迟到的 tts_end 再到），
+        以 _end_fallback 已建为幂等标志，防 conversation_end 双发与双兜底任务。"""
+        if self._end_fallback is not None:
+            return
         await self._send({"type": "conversation_end"})
         self._end_fallback = asyncio.create_task(self._force_close_after(30.0))
 

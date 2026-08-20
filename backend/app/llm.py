@@ -28,6 +28,9 @@ def shared_client() -> AsyncOpenAI:
         _shared_client = AsyncOpenAI(
             api_key=config.DASHSCOPE_API_KEY,
             base_url=config.LLM_BASE_URL,
+            # 显式超时：SDK 默认 600s，上游 hang 时用户会卡「思考中」最长 10 分钟
+            timeout=30.0,
+            max_retries=1,
         )
     return _shared_client
 
@@ -137,9 +140,11 @@ class LLMService:
                                 slot["function"]["arguments"] += tc.function.arguments
                 if getattr(choice, "finish_reason", None):
                     finish = choice.finish_reason
-        except Exception as e:
+        except Exception:
             log.exception("LLM 流式调用失败")
-            yield {"type": "text", "text": f"（模型调用失败：{e}）"}
+            # 异常细节只进日志；yield 友好文案事件（不进 TTS 正文——否则会被切句
+            # 朗读英文异常串，既难听又向终端用户泄露内部地址/状态码）
+            yield {"type": "error", "message": "模型暂时没有响应，请再说一遍"}
             yield {"type": "done", "tool_calls": [], "finish_reason": "error"}
             return
 
