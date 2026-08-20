@@ -42,6 +42,7 @@ const vadIndicatorEl = $("#vadIndicator");
 
 // 播放调度
 let nextStart = 0;
+const PLAY_LEAD_MS = 50; // 欠载恢复后为下一块加的前瞻缓冲（ms）：只在欠载钳位时追加，不延后首块，给后续块留到达窗口
 let sources = [];
 let endingByVoice = false;
 
@@ -239,7 +240,7 @@ function playPcm(arrayBuffer) {
   node.buffer = buf;
   node.connect(ctx.destination);
   const now = ctx.currentTime;
-  if (nextStart < now) nextStart = now;
+  if (nextStart < now) nextStart = now + (sources.length ? PLAY_LEAD_MS / 1000 : 0); // 欠载恢复：队列非空才加前瞻防连续贴播；首块不加不延后
   try {
     node.start(nextStart);
   } catch (e) {

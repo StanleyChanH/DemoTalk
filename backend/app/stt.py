@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Awaitable, Callable
 
 import dashscope
@@ -37,6 +38,8 @@ class STTService:
         self._recognition: Recognition | None = None
         # 最新 partial 文本缓存：供前端 VAD speech_end 提前触发 turn-end 时取用（不等 STT final）
         self._last_partial: str = ""
+        # 最近一次 partial 更新时刻（monotonic）：供 speech_end 快路径判断 partial 是否仍在出字
+        self._last_partial_at: float = 0.0
 
         # 全局设置（SDK 读取），后续 TTS 也复用
         dashscope.api_key = config.DASHSCOPE_API_KEY
@@ -62,6 +65,7 @@ class STTService:
                 else:
                     # 缓存最新 partial：前端 VAD speech_end 可据此提前结束回合
                     svc._last_partial = text
+                    svc._last_partial_at = time.monotonic()
                     coro = svc._on_partial(text)
                 # 从 SDK 线程把协程投递到事件循环
                 asyncio.run_coroutine_threadsafe(coro, svc._loop)
@@ -92,10 +96,16 @@ class STTService:
         if self._recognition is not None:
             self._recognition.send_audio_frame(pcm)
 
+
     @property
     def last_partial(self) -> str:
         """最新 STT partial 文本（供 VAD speech_end 提前触发 turn-end 时取用）。"""
         return self._last_partial
+
+    @property
+    def last_partial_at(self) -> float:
+        """最近一次 partial 更新时刻（monotonic，0 表示尚无 partial）。"""
+        return self._last_partial_at
 
     def stop(self) -> None:
         rec = self._recognition

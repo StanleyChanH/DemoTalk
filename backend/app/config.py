@@ -122,5 +122,16 @@ ENABLE_COMMA_SPLIT: bool = _bool("ENABLE_COMMA_SPLIT", True)
 SENTENCE_SPLIT_MAX_LEN: int = _int("SENTENCE_SPLIT_MAX_LEN", 12)
 # 前端 VAD 驱动 turn-end：用 onSpeechEnd 提前触发（替代等 STT 句末 final 800ms），首响路径最大优化
 ENABLE_VAD_TURN_END: bool = _bool("ENABLE_VAD_TURN_END", True)
+# speech_end 快路径 partial 追平：VAD 判停（~160ms 静音）早于 STT 出字完成，此刻 partial 可能
+# 缺尾词；短暂等 partial 稳定再开轮，防尾词截断（false=立即开轮最快）
+ENABLE_SPEECH_END_SETTLE: bool = _bool("ENABLE_SPEECH_END_SETTLE", True)
+# 追平等待总上限（ms）：超过即用当前 partial 开轮，不再等
+SPEECH_END_SETTLE_MS: int = _int("SPEECH_END_SETTLE_MS", 250)
+# partial 稳定判定阈值（ms）：距最近一次 partial 更新不足此值视为仍在出字
+SPEECH_END_SETTLE_STABLE_MS: int = _int("SPEECH_END_SETTLE_STABLE_MS", 120)
+# 首段喂 TTS 短阈值（字）：每轮首个 TTS 段不等标点/长度兜底，攒够即喂抢首包；0=禁用
+FIRST_FLUSH_LEN: int = _int("FIRST_FLUSH_LEN", 5)
+# TTS 预连接：worker 启动即建 WS 握手（与 LLM 首 token 并行），首句合成跳过建连
+ENABLE_TTS_PRECONNECT: bool = _bool("ENABLE_TTS_PRECONNECT", True)
 # 前端本地 barge-in：speaking 期 VAD 检测到开口即本地停播 + 上行 cancel（false 回退纯服务端）
 ENABLE_LOCAL_BARGE_IN: bool = _bool("ENABLE_LOCAL_BARGE_IN", True)

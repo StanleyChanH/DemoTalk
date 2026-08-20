@@ -311,9 +311,14 @@ class Session:
             return
         if self._endpoint_done:
             return  # 本轮已 endpoint（final 先到了）
-        text = (self.stt.last_partial or "").strip()
+        text = await self._settle_partial()
         if not text:
             return  # 暂无 partial：等 STT final 兜底
+        # settle 等待期间（多次 sleep 让出事件循环）状态可能已变：final 先到开轮 /
+        # 前端重复 speech_end 已开轮 / 已进入收尾——不复查会双开轮（重复 user_final、
+        # 顶掉进行中的轮、双倍 LLM 调用）
+        if not self._running or self._ending or self._endpoint_done or self.state != "listening":
+            return
         if self._is_echo(text):
             log.info("回声检测（speech_end）：丢弃疑似回声「%s」", text)
             return
@@ -321,6 +326,42 @@ class Session:
         self._last_activity = time.monotonic()
         await self._send({"type": "user_final", "text": text})
         self._begin_turn(text)
+
+    async def _settle_partial(self) -> str:
+        """取 last_partial，必要时等待其稳定（speech_end 快路径的追平等待）。
+
+        VAD 判停（~160ms 静音）早于 STT 出字完成，此刻 last_partial 可能缺尾词；
+        若距最近一次 partial 更新不足 STABLE_MS（仍在出字），小睡等待直到稳定，
+        总等待不超过 SETTLE_MS。ENABLE_SPEECH_END_SETTLE=false 时立即返回。
+        """
+        text = (self.stt.last_partial or "").strip()
+        if not config.ENABLE_SPEECH_END_SETTLE:
+            return text
+        deadline = time.monotonic() + config.SPEECH_END_SETTLE_MS / 1000.0
+        while time.monotonic() < deadline:
+            last_at = self.stt.last_partial_at
+            if last_at <= 0 or (time.monotonic() - last_at) * 1000.0 >= config.SPEECH_END_SETTLE_STABLE_MS:
+                break  # partial 已稳定（或从未出字）
+            await asyncio.sleep(0.05)
+            text = (self.stt.last_partial or "").strip()
+        return text
+
+    def _is_turn_dup(self, text: str) -> bool:
+        """speech_end 已用 partial 开过本轮时，判断 STT final 是否为其同源延迟副本。
+
+        副本特征：开轮后 TURN_END_DEDUP_WINDOW_MS 窗口内到达，且开轮文本（partial）
+        是 final 的子串（final 是 partial 的完整版；partial 截半词也是子串）。
+        用包含性而非相似度阈值——0.6 级阈值会把「打开客厅的灯→打开卧室的灯」这类
+        快改口误判为副本静默吞掉。窗口外一律视为新输入。
+        """
+        elapsed_ms = (time.monotonic() - self._t_turn_start) * 1000.0
+        if elapsed_ms >= config.TURN_END_DEDUP_WINDOW_MS:
+            return False
+        a = _echo_normalize(text)
+        b = _echo_normalize(self._turn_user_text)
+        if not a or not b:
+            return False
+        return b in a or _echo_similarity(a, b) >= 0.9
 
     # ---------- 一轮对话 ----------
 
@@ -333,6 +374,7 @@ class Session:
                 on_audio=self._on_tts_audio,
                 on_state=self._on_tts_state,
                 loop=self.loop,
+                preconnect=config.ENABLE_TTS_PRECONNECT,
             )
             self.tts = tts
             tts.start()
@@ -364,12 +406,19 @@ class Session:
                             if m:
                                 sentence = buffer[: m.end()]
                                 buffer = buffer[m.end():]
-                            elif config.SENTENCE_SPLIT_MAX_LEN > 0 and len(buffer) >= config.SENTENCE_SPLIT_MAX_LEN:
-                                # 无标点但已攒够长度：强制 flush 一段（长度兜底，抢首包）
-                                sentence = buffer
-                                buffer = ""
                             else:
-                                break
+                                # 长度兜底：无标点但攒够长度也强制 flush 一段。
+                                # 首段用更短阈值（FIRST_FLUSH_LEN>0 时）抢首包，之后用 MAX_LEN
+                                max_len = (
+                                    config.FIRST_FLUSH_LEN
+                                    if not fed_any and config.FIRST_FLUSH_LEN > 0
+                                    else config.SENTENCE_SPLIT_MAX_LEN
+                                )
+                                if max_len > 0 and len(buffer) >= max_len:
+                                    sentence = buffer
+                                    buffer = ""
+                                else:
+                                    break
                             if active() and sentence.strip():
                                 tts.feed(sentence)
                                 self._echo_ref.append(sentence)
@@ -520,6 +569,7 @@ class Session:
             on_audio=self._on_tts_audio,
             on_state=self._on_tts_state,
             loop=self.loop,
+            preconnect=config.ENABLE_TTS_PRECONNECT,
         )
         self.tts = tts  # _on_tts_audio 的 source is self.tts 判定需要
         tts.start()
