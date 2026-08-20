@@ -130,8 +130,11 @@ class STTService:
     def stop(self) -> None:
         rec = self._recognition
         self._recognition = None
-        if rec is not None:
-            try:
-                rec.stop()
-            except Exception:
-                log.exception("STT stop 异常")
+        dead = self._dead_rec
+        self._dead_rec = None
+        for r in (rec, dead):
+            if r is not None:
+                try:
+                    r.stop()
+                except Exception:
+                    log.exception("STT stop 异常")

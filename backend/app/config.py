@@ -129,6 +129,10 @@ ENABLE_SPEECH_END_SETTLE: bool = _bool("ENABLE_SPEECH_END_SETTLE", True)
 SPEECH_END_SETTLE_MS: int = _int("SPEECH_END_SETTLE_MS", 250)
 # partial 稳定判定阈值（ms）：距最近一次 partial 更新不足此值视为仍在出字
 SPEECH_END_SETTLE_STABLE_MS: int = _int("SPEECH_END_SETTLE_STABLE_MS", 120)
+# turn-end 去重窗口（ms）：speech_end 已用 partial 开轮后，仅此窗口内且文本相似的
+# STT final 视为同源延迟副本丢弃；窗口外或内容不同的是新用户输入（thinking 期开新轮
+# 打断旧轮、speaking 期走 barge-in），不再整个轮次期静默吞掉所有输入
+TURN_END_DEDUP_WINDOW_MS: int = _int("TURN_END_DEDUP_WINDOW_MS", 1500)
 # 首段喂 TTS 短阈值（字）：每轮首个 TTS 段不等标点/长度兜底，攒够即喂抢首包；0=禁用
 FIRST_FLUSH_LEN: int = _int("FIRST_FLUSH_LEN", 5)
 # TTS 预连接：worker 启动即建 WS 握手（与 LLM 首 token 并行），首句合成跳过建连

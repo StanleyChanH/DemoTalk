@@ -183,6 +183,17 @@ class TTSService:
                 # 否则 SDK 会抛 InvalidTask("speech synthesizer has not been started.")
                 # 阻塞直到剩余文本合成完成
                 synth.streaming_complete()
+            else:
+                # 零文本收尾（feed 过 0 句即 finish）：投递 tts_end，让「无文本也是一次
+                # 完整的 TTS 生命周期」成为协议保证——否则 session 状态机等不到
+                # tts_end 永远卡在 thinking（LLM 空回复 / 工具预算耗尽等场景）。
+                # 预连接已建的 ws 必须关闭，否则每轮零文本泄漏一条 WS 连接
+                if getattr(synth, "ws", None) is not None:
+                    try:
+                        synth.ws.close()
+                    except Exception:
+                        pass
+                asyncio.run_coroutine_threadsafe(self._on_state("tts_end", svc), svc._loop)
         except Exception:
             log.exception("TTS worker 异常")
             asyncio.run_coroutine_threadsafe(self._on_state("tts_error", svc), self._loop)

@@ -104,6 +104,26 @@ def test_clear_by_source_after_register_into():
 
 # --- 状态记录：statuses() 反映每 server 连接结果（供 /mcp/status）---
 
+async def test_load_all_merges_config_errors_into_statuses():
+    """配置解析阶段的单 server 错误并入 statuses：/mcp/status 可区分「没配」与「配错」。"""
+    from app.mcp.config import ServerConfigError
+
+    m = McpManager()
+    t1 = MagicMock(); t1.name = "tA"; t1.description = "dA"; t1.inputSchema = {"type": "object", "properties": {}}
+    m._make_client = lambda cfg: _fake_client(cfg.name, [t1])
+    await m.load_all(
+        [ServerConfig(name="good", type="sse", url="u")],
+        config_errors=[ServerConfigError("bad", "缺少必填字段 url")],
+    )
+
+    st = m.statuses()
+    by_name = {s["name"]: s for s in st}
+    assert by_name["bad"]["status"] == "failed"
+    assert by_name["bad"]["type"] == "config"
+    assert "url" in by_name["bad"]["error"]
+    assert by_name["good"]["status"] == "connected"
+
+
 async def test_statuses_reflect_connected_and_failed():
     m = McpManager()
     t1 = MagicMock(); t1.name = "tA"; t1.description = "dA"; t1.inputSchema = {"type": "object", "properties": {}}

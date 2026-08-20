@@ -238,6 +238,32 @@ body::before {
   color: var(--err);
   border: 1px solid rgba(248, 113, 113, .35);
 }
+.msg.error.reconnect {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  max-width: 92%;
+}
+.reconnect-btn {
+  padding: 5px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(248, 113, 113, .45);
+  background: rgba(248, 113, 113, .16);
+  color: var(--err);
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease;
+}
+.reconnect-btn:hover {
+  background: rgba(248, 113, 113, .28);
+  border-color: rgba(248, 113, 113, .65);
+}
+.reconnect-btn:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+}
 
 .cursor::after {
   content: "▋";

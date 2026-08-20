@@ -127,7 +127,7 @@ docker compose up backend      # 仅后端：:8000，可被任意 WS 客户端 /
 docker compose up frontend     # 仅前端：:8080，页面可加载；后端不在时 WS 连不上 → 优雅降级
 ```
 
-**停止**：`docker compose down`。**改完 `.env` 生效**：`docker compose restart`。
+**停止**：`docker compose down`。**改完 `.env` 生效**：`docker compose up -d`（env 变化会触发容器重建；`restart` **不会**重读 `.env`，改 Key/改地址后用 restart 会静默沿用旧值）。
 
 说明：
 
@@ -135,7 +135,7 @@ docker compose up frontend     # 仅前端：:8080，页面可加载；后端不
 - **生产 wss**：后端容器内跑明文 `ws`；`wss`（WS over TLS）由后端前置 nginx/Caddy 终止 TLS 后反代到后端容器，`.env` 设 `DEMOTALK_BACKEND_URL=wss://...`。最小示例见下方「生产 wss 反代」。
 - 端口：后端宿主 `BACKEND_PORT`（容器内恒 8000），前端宿主 `FRONTEND_PORT`（容器内恒 80）。
 - 首次需联网：构建拉基础镜像与依赖；运行时前端 VAD 库走 jsdelivr CDN，之后浏览器缓存。
-- 后端镜像内置默认 `mcp.json`（SSE 类型）。自定义 MCP 取消 `docker-compose.yml` 里 `backend.volumes` 注释用宿主 `backend/mcp.json` 覆盖；stdio 类 MCP（如 `npx`）需自行在后端镜像补运行时。
+- `mcp.json` **不打镜像、不入库**：按模板 `backend/mcp.json.example` 创建真实 `backend/mcp.json`（已 gitignore），取消 `docker-compose.yml` 里 `backend.volumes` 注释挂载注入（详见下方「安全须知」）；stdio 类 MCP（如 `npx`）需自行在后端镜像补运行时。
 - 多阶段构建、非 root 运行；后端镜像仅打包 `app/`、前端镜像仅打包 `static/`，彻底分离。
 
 ### 生产 wss 反代（后端前置 nginx 示例）
@@ -157,6 +157,12 @@ server {
 }
 ```
 然后 `.env` 设 `DEMOTALK_BACKEND_URL=wss://api.example.com`，`docker compose up frontend` 重新生成 `config.js`。
+
+### 安全须知
+
+- **`mcp.json` 视为凭证，不入库、不打镜像**：文件内含私有 MCP 端点 URL（URL 路径中的随机段即访问凭证）。部署时从模板 `backend/mcp.json.example` 复制出真实 `backend/mcp.json`（已被 gitignore），再经 `docker-compose.yml` 的 `backend.volumes` 挂载注入容器。历史上已提交到公开仓库的端点应视为已泄漏，请到 ModelScope 控制台**作废并重建**。
+- **后端端口默认仅绑定 127.0.0.1**：后端 `/ws` 无鉴权，任意能连上的客户端都会消耗你的付费 API 配额。局域网部署需在 `docker-compose.yml` 中显式改为全部接口（去掉 `127.0.0.1:` 前缀）；生产应经 TLS + 鉴权反代（见上方「生产 wss 反代」）后再暴露。
+- **浏览器来源校验 `WS_ALLOWED_ORIGINS`**：`.env` 逗号分隔的 Origin 白名单；留空默认仅允许 localhost / 127.0.0.1 来源。局域网从其他设备访问前端时，需把前端来源（如 `http://192.168.1.10:8080`）加入白名单，否则浏览器 WS 连接会被拒绝；非浏览器客户端（无 Origin，如 selftest）不受限。
 
 ## 配置项（.env）
 
@@ -186,16 +192,25 @@ server {
 | `MAX_TOOL_CALLS_PER_TURN` | `3` | 每轮工具调用上限 |
 | `ENABLE_END_BY_VOICE` | `true` | 是否启用「语义结束」（说再见等由 LLM 调 `end_conversation` 结束） |
 | `ENABLE_MCP` | `true` | 是否启用 MCP（外部工具服务器） |
-| `MCP_CONFIG_FILE` | `mcp.json` | MCP 配置文件路径（mcpServers 格式）；配错会在 `/mcp/status` 与启动日志报错 |
+| `MCP_CONFIG_FILE` | `mcp.json` | MCP 配置文件路径（mcpServers 格式）；全局语法错禁用 MCP，单 server 配错跳过该项（其余照常），均在 `/mcp/status` 与启动日志报错 |
+| `MCP_TOOL_TIMEOUT` | `15` | MCP 单次工具调用超时(秒) |
+| `MCP_CONNECT_TIMEOUT` | `15` | MCP 启动时连接+枚举工具的单 server 超时(秒) |
 | `ENABLE_LATENCY_METRIC` | `true` | 每轮首包下发端到端延迟埋点（total/tts_first/llm_ttft ms） |
 | `ENABLE_COMMA_SPLIT` | `true` | 句子切分含逗号/冒号，更早喂 TTS（false 退回仅句末标点） |
 | `SENTENCE_SPLIT_MAX_LEN` | `12` | 无标点时累积到此字数也强制喂 TTS（0=禁用） |
 | `ENABLE_VAD_TURN_END` | `true` | 前端 VAD `speech_end` 提前触发回合结束（替代等 STT final 800ms） |
+| `TURN_END_DEDUP_WINDOW_MS` | `1500` | speech_end 开轮后此窗口内且文本相似的 STT final 视为同源副本丢弃；窗口外/不同文本是新输入（thinking 期可打断旧轮、speaking 期触发服务端 barge-in） |
 | `ENABLE_LOCAL_BARGE_IN` | `true` | 前端 VAD 即时本地打断 + 上行 cancel（false 回退纯服务端） |
+| `ENABLE_SPEECH_END_SETTLE` | `true` | speech_end 快路径短暂等 STT partial 稳定再开轮，防尾词截断（false=立即开轮） |
+| `SPEECH_END_SETTLE_MS` | `250` | 上述追平等待总上限（ms） |
+| `SPEECH_END_SETTLE_STABLE_MS` | `120` | partial 稳定判定阈值（距最近一次更新的毫秒数） |
+| `FIRST_FLUSH_LEN` | `5` | 每轮首个 TTS 段的短切分阈值（字），攒够即喂抢首包；`0`=禁用 |
+| `ENABLE_TTS_PRECONNECT` | `true` | TTS worker 启动即预建 WS 握手（与 LLM 首 token 并行），缩短首包 |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | 本地直接跑后端时的监听（docker 容器内恒 8000） |
 | `BACKEND_PORT` | `8000` | docker：后端宿主端口（浏览器 WS 直连） |
 | `FRONTEND_PORT` | `8080` | docker：前端宿主端口（浏览器打开） |
 | `DEMOTALK_BACKEND_URL` | `ws://localhost:8000` | 浏览器视角后端 WS 地址（生产 `wss://...`） |
+| `WS_ALLOWED_ORIGINS` | （空） | `/ws` 浏览器 Origin 白名单（逗号分隔）；留空仅允许 localhost / 127.0.0.1 来源，局域网访问需把前端来源加入（见「安全须知」） |
 
 ### 运行时开关（前端）
 
@@ -252,7 +267,8 @@ DemoTalk/
 │   │   └── mcp/            # MCP client（config/client/adapter/manager）
 │   ├── tests/              # pytest 单测
 │   ├── scripts/selftest.py # 真实全链路自检
-│   ├── pyproject.toml / uv.lock / mcp.json / .python-version
+│   ├── pyproject.toml / uv.lock / mcp.json.example / .python-version
+│   │                        # mcp.json（真实配置）运行时创建，不入库
 │   ├── Dockerfile          # 后端镜像（uv 多阶段，仅打包 app/）
 │   └── .dockerignore
 ├── frontend/               # 前端（nginx 纯静态）
@@ -288,7 +304,7 @@ DemoTalk/
 
 DemoTalk 可作为 MCP client 连接外部 MCP server，把 server 的工具暴露给 LLM。MCP 工具与视觉 `take_photo` 共存，复用同一 tool-calling 循环。
 
-配置文件 `backend/mcp.json`（标准 `mcpServers` 格式），支持 SSE / streamable_http / stdio（前两者填 `url`，stdio 填 `command`）：
+配置文件 `backend/mcp.json`（标准 `mcpServers` 格式；**不入库不打镜像**，从模板 `backend/mcp.json.example` 复制创建，docker 部署经 volume 挂载注入），支持 SSE / streamable_http / stdio（前两者填 `url`，stdio 填 `command`）：
 
 ```json
 {
@@ -304,12 +320,12 @@ DemoTalk 可作为 MCP client 连接外部 MCP server，把 server 的工具暴�
 
 ### 接入步骤
 
-1. 编辑 `backend/mcp.json`，在 `mcpServers` 下加一项（SSE / streamable_http 填 `url`，stdio 填 `command`/`args`/`env`）。
+1. 从 `backend/mcp.json.example` 复制创建 `backend/mcp.json`（若尚无；该文件含私有端点，不入库），在 `mcpServers` 下加一项（SSE / streamable_http 填 `url`，stdio 填 `command`/`args`/`env`）。
 2. 确认 `.env` 的 `ENABLE_MCP=true`（默认即开）。
 3. 重启后端生效（加载只在启动时做一次）：`docker compose restart backend`，或本地重启 uvicorn。
 4. 验证连接：`curl -s http://localhost:8000/mcp/status`，或看后端启动日志里每个 server 的连接结果。
 
-> 配置写错（JSON 语法、`type` 非 `sse`/`stdio`、缺必填字段）会在启动日志打 `ERROR ... MCP 配置错误` 并禁用 MCP，但**不影响主服务**（语音对话照常）。
+> 配置写错的分级处理：**全局错误**（JSON 语法、`mcpServers` 结构错）会在启动日志打 `ERROR ... MCP 配置错误` 并禁用 MCP；**单个 server 配错**（`type` 非法、缺必填字段、`args`/`env` 类型错）只跳过该项、其余 server 照常加载。两类错误都会出现在 `/mcp/status`（`type: "config"`、`status: "failed"`）与启动日志，且**不影响主服务**（语音对话照常）。
 
 ### 连接失败排查
 

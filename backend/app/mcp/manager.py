@@ -14,7 +14,7 @@ from .. import config
 from ..tools.registry import ToolRegistry
 from .adapter import McpToolAdapter
 from .client import McpClient
-from .config import ServerConfig
+from .config import ServerConfig, ServerConfigError
 
 log = logging.getLogger("demotalk.mcp")
 
@@ -23,8 +23,13 @@ log = logging.getLogger("demotalk.mcp")
 _URL_RE = re.compile(r"https?://\S+")
 
 
+def _sanitize_text(s: str) -> str:
+    """统一脱敏：剥 URL + 截断（连接失败与配置错误共用，行为一致）。"""
+    return _URL_RE.sub("[url]", s)[:300]
+
+
 def _sanitize_error(e: BaseException) -> str:
-    return _URL_RE.sub("[url]", str(e))[:300]
+    return _sanitize_text(str(e))
 
 
 @dataclass
@@ -48,13 +53,22 @@ class McpManager:
         """工厂方法（便于测试覆盖）。"""
         return McpClient(cfg)
 
-    async def load_all(self, configs: list[ServerConfig]) -> None:
+    async def load_all(
+        self,
+        configs: list[ServerConfig],
+        config_errors: list[ServerConfigError] | None = None,
+    ) -> None:
         """并行连所有 server；单个失败/超时跳过（记为 failed），不影响其他。
 
         每 server 整体限时 MCP_CONNECT_TIMEOUT（连接+initialize+枚举工具），
         避免单个不回包的 server 卡死服务启动。
+        配置解析阶段的单 server 错误（config_errors）同样并入 statuses 透出，
+        让 /mcp/status 能区分「没配 server」与「配错了」。
         """
-        self._statuses = []
+        self._statuses = [
+            ServerStatus(e.name, "config", "failed", error=_sanitize_text(e.error))
+            for e in (config_errors or [])
+        ]
         results = await asyncio.gather(
             *(self._load_one(cfg) for cfg in configs),
             return_exceptions=False,

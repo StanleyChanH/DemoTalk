@@ -16,7 +16,12 @@ from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 
 from . import config
-from .mcp.config import McpConfigError, load_mcp_config as _load_mcp_config
+from .mcp.config import (
+    McpConfigError,
+    ServerConfig,
+    ServerConfigError,
+    load_mcp_config as _load_mcp_config,
+)
 from .mcp.manager import mcp_manager
 from .session import Session
 
@@ -51,13 +56,16 @@ def _origin_allowed(origin: str) -> bool:
 @asynccontextmanager
 async def lifespan(app):
     if config.ENABLE_MCP:
+        servers: list[ServerConfig] = []
+        cfg_errors: list[ServerConfigError] = []
         try:
-            servers = _load_mcp_config(config.MCP_CONFIG_FILE)
+            servers, cfg_errors = _load_mcp_config(config.MCP_CONFIG_FILE)
         except McpConfigError as e:
-            # 配置语法/字段错：禁用 MCP，但不崩主服务（MCP 是可选增强）
+            # 全局配置错误（JSON 语法 / 结构）：禁用 MCP 但不崩主服务（MCP 是可选增强）；
+            # 也并入 config_errors 透出到 /mcp/status，与「没配 server」区分开
             log.error("MCP 配置错误，已禁用 MCP（主服务不受影响）：%s", e)
-            servers = []
-        await mcp_manager.load_all(servers)
+            cfg_errors.append(ServerConfigError("mcp.json", str(e)))
+        await mcp_manager.load_all(servers, config_errors=cfg_errors)
     yield
     await mcp_manager.close_all()
 
@@ -125,9 +133,22 @@ async def ws_endpoint(ws: WebSocket):
         await ws.close()
         return
 
-    await session.start()
-    log.info("新会话已建立")
     try:
+        try:
+            await session.start()
+        except Exception:
+            # STT 建连失败（网络不通 / Key 无效）等：告知用户原因，
+            # 并经下方 finally 走完整 shutdown 链路（否则孤儿看门狗任务空转、资源泄漏）
+            log.exception("会话启动失败")
+            try:
+                await ws.send_text(json.dumps(
+                    {"type": "error", "message": "语音识别服务连接失败，请检查网络后重试"},
+                    ensure_ascii=False,
+                ))
+            except Exception:
+                pass
+            raise
+        log.info("新会话已建立")
         while True:
             msg = await ws.receive()
             mtype = msg.get("type")

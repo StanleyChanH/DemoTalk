@@ -106,6 +106,8 @@ class Session:
 
         # 低延迟：turn-end 去重（前端 VAD speech_end 与 STT final 先到先触发，后到丢弃）
         self._endpoint_done: bool = False
+        # 本轮的用户输入文本（speech_end 用 partial 开轮时的 partial）：供去重判定比对
+        self._turn_user_text: str = ""
         # 延迟埋点：本轮起算时刻、LLM 首字时刻、是否已发首包指标
         self._t_turn_start: float = 0.0
         self._t_llm_first: float | None = None
@@ -279,9 +281,11 @@ class Session:
             log.info("回声检测：丢弃疑似回声输入「%s」", text)
             return
 
-        # turn-end 去重：若前端 VAD speech_end 已用 partial 提前开过本轮，
-        # 此处 STT final 是同源延迟副本（约晚 800ms），丢弃以避免重复开轮 / 自我打断。
-        if self._endpoint_done:
+        # turn-end 去重：若前端 VAD speech_end 已用 partial 提前开过本轮，此处 STT final
+        # 是同源延迟副本（约晚 800ms）则丢弃。仅限开轮后的短时间窗内且文本相似——
+        # 窗口外/内容不同的 final 是新用户输入，thinking 期开新轮（自然打断旧轮，
+        # 覆盖 MCP 工具执行期说话被静默忽略的黑洞）、speaking 期走 barge-in。
+        if self._endpoint_done and self._is_turn_dup(text):
             log.debug("turn-end 去重：丢弃延迟到达的 STT final「%s」", text)
             return
 
@@ -302,9 +306,11 @@ class Session:
         """开新一轮的公共前置：标记 endpoint、记起算时刻、自增 turn、调度 _run_turn。
 
         speech_end（partial）与 STT final 两条触发路径共用；先到者置 _endpoint_done=True，
-        后到者见 True 即丢弃（见 _on_final / _on_speech_end 的去重闸门）。
+        后到者经 _is_turn_dup 判定：开轮后短时间窗内且文本相似的 final 是同源延迟副本
+        （丢弃），窗口外/内容不同的是新输入（正常放行，见 _on_final）。
         """
         self._endpoint_done = True
+        self._turn_user_text = text
         self._t_turn_start = time.monotonic()
         self._t_llm_first = None
         self._tts_metric_sent = False
