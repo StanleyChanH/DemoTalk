@@ -63,6 +63,7 @@ class Session:
         self.stt = STTService(
             on_partial=self._on_partial,
             on_final=self._on_final,
+            on_fatal=self._on_stt_fatal,
             loop=loop,
         )
         self.llm = LLMService()
@@ -96,6 +97,8 @@ class Session:
         # 回声检测：最近一轮喂给 TTS 的句子（比对参考）；speaking 结束时刻（hangover 窗口）
         self._echo_ref: list[str] = []
         self._speaking_ended_at: float = 0.0
+        # STT 连接已异常断开（fatal 已上报）：幂等标志，防 on_error+on_close 重复发消息
+        self._stt_dead = False
         # 空闲超时：是否启用（会话级，前端 set_flags 可动态覆盖）；最近一次会话活动时刻；watchdog 任务
         self.idle_timeout_enabled = config.ENABLE_IDLE_TIMEOUT
         self._last_activity: float = 0.0
@@ -103,6 +106,8 @@ class Session:
 
         # 低延迟：turn-end 去重（前端 VAD speech_end 与 STT final 先到先触发，后到丢弃）
         self._endpoint_done: bool = False
+        # 本轮的用户输入文本（speech_end 用 partial 开轮时的 partial）：供去重判定比对
+        self._turn_user_text: str = ""
         # 延迟埋点：本轮起算时刻、LLM 首字时刻、是否已发首包指标
         self._t_turn_start: float = 0.0
         self._t_llm_first: float | None = None
@@ -243,7 +248,22 @@ class Session:
     async def _on_partial(self, text: str) -> None:
         if not self._running:
             return
+        # partial 到达即用户在说话：刷新空闲计时。长段陈述无句末停顿时 final 迟迟不来，
+        # 不刷新会被空闲看门狗误判「不需要我了」而在说话中途强行断开
+        self._last_activity = time.monotonic()
         await self._send({"type": "partial", "text": text})
+
+    async def _on_stt_fatal(self, reason: str) -> None:
+        """STT 连接异常断开（网络闪断 / 上游踢线）：明确告知用户并给出恢复路径。
+
+        不自动重建（当前版本）：识别通道已死，用户对着失聪的会话继续说话只会更困惑；
+        重开会话即可恢复。置 _stt_dead 幂等（on_error 与 on_close 可能先后都触发）。
+        """
+        if not self._running or self._stt_dead:
+            return
+        self._stt_dead = True
+        log.error("STT 连接异常断开：%s", reason)
+        await self._send({"type": "error", "message": "语音识别连接中断，请点击「结束对话」后重新开始"})
 
     async def _on_final(self, text: str) -> None:
         if not self._running:
@@ -261,9 +281,11 @@ class Session:
             log.info("回声检测：丢弃疑似回声输入「%s」", text)
             return
 
-        # turn-end 去重：若前端 VAD speech_end 已用 partial 提前开过本轮，
-        # 此处 STT final 是同源延迟副本（约晚 800ms），丢弃以避免重复开轮 / 自我打断。
-        if self._endpoint_done:
+        # turn-end 去重：若前端 VAD speech_end 已用 partial 提前开过本轮，此处 STT final
+        # 是同源延迟副本（约晚 800ms）则丢弃。仅限开轮后的短时间窗内且文本相似——
+        # 窗口外/内容不同的 final 是新用户输入，thinking 期开新轮（自然打断旧轮，
+        # 覆盖 MCP 工具执行期说话被静默忽略的黑洞）、speaking 期走 barge-in。
+        if self._endpoint_done and self._is_turn_dup(text):
             log.debug("turn-end 去重：丢弃延迟到达的 STT final「%s」", text)
             return
 
@@ -284,9 +306,11 @@ class Session:
         """开新一轮的公共前置：标记 endpoint、记起算时刻、自增 turn、调度 _run_turn。
 
         speech_end（partial）与 STT final 两条触发路径共用；先到者置 _endpoint_done=True，
-        后到者见 True 即丢弃（见 _on_final / _on_speech_end 的去重闸门）。
+        后到者经 _is_turn_dup 判定：开轮后短时间窗内且文本相似的 final 是同源延迟副本
+        （丢弃），窗口外/内容不同的是新输入（正常放行，见 _on_final）。
         """
         self._endpoint_done = True
+        self._turn_user_text = text
         self._t_turn_start = time.monotonic()
         self._t_llm_first = None
         self._tts_metric_sent = False
@@ -311,9 +335,14 @@ class Session:
             return
         if self._endpoint_done:
             return  # 本轮已 endpoint（final 先到了）
-        text = (self.stt.last_partial or "").strip()
+        text = await self._settle_partial()
         if not text:
             return  # 暂无 partial：等 STT final 兜底
+        # settle 等待期间（多次 sleep 让出事件循环）状态可能已变：final 先到开轮 /
+        # 前端重复 speech_end 已开轮 / 已进入收尾——不复查会双开轮（重复 user_final、
+        # 顶掉进行中的轮、双倍 LLM 调用）
+        if not self._running or self._ending or self._endpoint_done or self.state != "listening":
+            return
         if self._is_echo(text):
             log.info("回声检测（speech_end）：丢弃疑似回声「%s」", text)
             return
@@ -321,6 +350,42 @@ class Session:
         self._last_activity = time.monotonic()
         await self._send({"type": "user_final", "text": text})
         self._begin_turn(text)
+
+    async def _settle_partial(self) -> str:
+        """取 last_partial，必要时等待其稳定（speech_end 快路径的追平等待）。
+
+        VAD 判停（~160ms 静音）早于 STT 出字完成，此刻 last_partial 可能缺尾词；
+        若距最近一次 partial 更新不足 STABLE_MS（仍在出字），小睡等待直到稳定，
+        总等待不超过 SETTLE_MS。ENABLE_SPEECH_END_SETTLE=false 时立即返回。
+        """
+        text = (self.stt.last_partial or "").strip()
+        if not config.ENABLE_SPEECH_END_SETTLE:
+            return text
+        deadline = time.monotonic() + config.SPEECH_END_SETTLE_MS / 1000.0
+        while time.monotonic() < deadline:
+            last_at = self.stt.last_partial_at
+            if last_at <= 0 or (time.monotonic() - last_at) * 1000.0 >= config.SPEECH_END_SETTLE_STABLE_MS:
+                break  # partial 已稳定（或从未出字）
+            await asyncio.sleep(0.05)
+            text = (self.stt.last_partial or "").strip()
+        return text
+
+    def _is_turn_dup(self, text: str) -> bool:
+        """speech_end 已用 partial 开过本轮时，判断 STT final 是否为其同源延迟副本。
+
+        副本特征：开轮后 TURN_END_DEDUP_WINDOW_MS 窗口内到达，且开轮文本（partial）
+        是 final 的子串（final 是 partial 的完整版；partial 截半词也是子串）。
+        用包含性而非相似度阈值——0.6 级阈值会把「打开客厅的灯→打开卧室的灯」这类
+        快改口误判为副本静默吞掉。窗口外一律视为新输入。
+        """
+        elapsed_ms = (time.monotonic() - self._t_turn_start) * 1000.0
+        if elapsed_ms >= config.TURN_END_DEDUP_WINDOW_MS:
+            return False
+        a = _echo_normalize(text)
+        b = _echo_normalize(self._turn_user_text)
+        if not a or not b:
+            return False
+        return b in a or _echo_similarity(a, b) >= 0.9
 
     # ---------- 一轮对话 ----------
 
@@ -333,6 +398,7 @@ class Session:
                 on_audio=self._on_tts_audio,
                 on_state=self._on_tts_state,
                 loop=self.loop,
+                preconnect=config.ENABLE_TTS_PRECONNECT,
             )
             self.tts = tts
             tts.start()
@@ -364,19 +430,30 @@ class Session:
                             if m:
                                 sentence = buffer[: m.end()]
                                 buffer = buffer[m.end():]
-                            elif config.SENTENCE_SPLIT_MAX_LEN > 0 and len(buffer) >= config.SENTENCE_SPLIT_MAX_LEN:
-                                # 无标点但已攒够长度：强制 flush 一段（长度兜底，抢首包）
-                                sentence = buffer
-                                buffer = ""
                             else:
-                                break
+                                # 长度兜底：无标点但攒够长度也强制 flush 一段。
+                                # 首段用更短阈值（FIRST_FLUSH_LEN>0 时）抢首包，之后用 MAX_LEN
+                                max_len = (
+                                    config.FIRST_FLUSH_LEN
+                                    if not fed_any and config.FIRST_FLUSH_LEN > 0
+                                    else config.SENTENCE_SPLIT_MAX_LEN
+                                )
+                                if max_len > 0 and len(buffer) >= max_len:
+                                    sentence = buffer
+                                    buffer = ""
+                                else:
+                                    break
                             if active() and sentence.strip():
                                 tts.feed(sentence)
                                 self._echo_ref.append(sentence)
                                 fed_any = True
+                    elif event["type"] == "error":
+                        # LLM 调用失败：转发友好文案（异常细节已在 llm.py 落日志）
+                        await self._send({"type": "error", "message": event.get("message", "模型调用失败")})
                     elif event["type"] == "done":
                         tool_calls = event.get("tool_calls", [])
                 if not active():
+                    self._flush_tool_placeholders(tool_calls, set())
                     tts.cancel()
                     return
                 if buffer.strip() and active():
@@ -387,9 +464,13 @@ class Session:
                     if active():
                         tts.finish()
                     break  # finish_reason=stop
-                # 执行本轮所有 tool_calls
+                # 执行本轮所有 tool_calls。answered 记录已应答的 call_id；
+                # 被打断（not active）提前返回时必须为未应答项补占位，否则悬空
+                # tool_calls 会让后续轮次的 LLM 调用连续 400（详见 LLMService.add_user 兜底）。
+                answered: set[str] = set()
                 for tc in tool_calls:
                     if not active():
+                        self._flush_tool_placeholders(tool_calls, answered)
                         tts.cancel()
                         return
                     call_id = tc.get("id", "")
@@ -410,7 +491,9 @@ class Session:
                     # 始终补上 tool result：astream_once 已 append assistant(tool_calls)，
                     # 必须紧跟 tool 响应，否则下次 API 调用会因 tool_calls 无响应报错。
                     self.llm.add_tool(call_id, result.to_message_content())
+                    answered.add(call_id)
                     if not active():
+                        self._flush_tool_placeholders(tool_calls, answered)
                         tts.cancel()
                         return
                 # end_conversation 已请求结束：不再调 LLM，让告别语 TTS 自然播完
@@ -426,6 +509,11 @@ class Session:
             else:
                 # 达到 MAX_TOOL_CALLS_PER_TURN，强制收尾
                 if active():
+                    if not fed_any:
+                        # 预算耗尽且全程零文本：喂兜底话术，让用户听到失败反馈
+                        # 而非无声结束（feed 后 TTS 正常走完 → tts_end → 回 listening）
+                        tts.feed("抱歉，这个操作我没能完成。")
+                        self._echo_ref.append("抱歉，这个操作我没能完成。")  # 回声检测参考
                     tts.finish()
         except Exception:
             log.exception("_run_turn 异常")
@@ -437,7 +525,30 @@ class Session:
                     pass
             await self._set_state("listening")
 
+    def _flush_tool_placeholders(self, tool_calls: list[dict], answered: set[str]) -> None:
+        """为被打断时尚未应答的 tool_calls 补占位 tool 响应。
+
+        astream_once 已把 assistant(tool_calls) 追加进 LLM 历史，每项都必须紧跟 tool
+        响应，否则下次 LLM 请求 400；占位文案让模型知道该工具被用户打断未执行。
+        （LLMService.add_user 另有兜底 flush + add_tool 去重，覆盖慢工具迟到结果的竞态。）
+        """
+        for tc in tool_calls:
+            cid = tc.get("id", "")
+            if cid and cid not in answered:
+                self.llm.add_tool(cid, [{"type": "text", "text": "(本轮被用户打断，工具未完成执行)"}])
+
     async def _barge_in(self) -> None:
+        if self._ending:
+            # 收尾期打断：告别语 TTS 已被取消，其 tts_end 回调不会再触发（source 判定
+            # 丢弃），conversation_end 将永不发出；而 _ending 会阻断后续所有输入与空闲
+            # 看门狗——不处理会话会永久僵死。直接跳到结束流程收尾。
+            log.info("barge-in（收尾期）：跳过告别语，直接结束会话")
+            if self.tts is not None:
+                self.tts.cancel()
+                self.tts = None
+            await self._send({"type": "cancel_playback"})
+            await self._end_conversation_close()
+            return
         log.info("barge-in：打断当前 TTS")
         self._current_turn += 1  # 使正在进行的轮次失效
         self._last_activity = time.monotonic()  # 打断也算用户活动，刷新空闲计时
@@ -490,6 +601,7 @@ class Session:
             on_audio=self._on_tts_audio,
             on_state=self._on_tts_state,
             loop=self.loop,
+            preconnect=config.ENABLE_TTS_PRECONNECT,
         )
         self.tts = tts  # _on_tts_audio 的 source is self.tts 判定需要
         tts.start()
@@ -506,7 +618,11 @@ class Session:
 
     async def _end_conversation_close(self) -> None:
         """语义结束的实际关闭动作：通知前端 + 兜底强制关闭。
-        由 tts_end（有告别语）或 _run_turn 结束分支（无告别语）触发。"""
+        由 tts_end（有告别语）、_run_turn 同步分支（零文本兜底）或收尾期 barge-in 触发。
+        多个来源可能先后到达（如零文本时同步收尾先跑、TTS worker 迟到的 tts_end 再到），
+        以 _end_fallback 已建为幂等标志，防 conversation_end 双发与双兜底任务。"""
+        if self._end_fallback is not None:
+            return
         await self._send({"type": "conversation_end"})
         self._end_fallback = asyncio.create_task(self._force_close_after(30.0))
 

@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 async def test_lifespan_loads_mcp_when_enabled(monkeypatch):
     import app.main as main
     monkeypatch.setattr(main.config, "ENABLE_MCP", True)
-    monkeypatch.setattr(main, "_load_mcp_config", lambda p: [])
+    monkeypatch.setattr(main, "_load_mcp_config", lambda p: ([], []))
     main.mcp_manager.load_all = AsyncMock()
     main.mcp_manager.close_all = AsyncMock()
 

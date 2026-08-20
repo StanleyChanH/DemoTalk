@@ -103,6 +103,15 @@ ENABLE_END_BY_VOICE: bool = _bool("ENABLE_END_BY_VOICE", True)
 # ---- MCP ----
 ENABLE_MCP: bool = _bool("ENABLE_MCP", True)
 MCP_CONFIG_FILE: str = _get("MCP_CONFIG_FILE", "mcp.json")
+# 单次 MCP 工具调用超时（秒）：SDK 默认永不超时，挂死的工具会永久卡住会话
+MCP_TOOL_TIMEOUT: int = _int("MCP_TOOL_TIMEOUT", 15)
+# 启动时连接单个 MCP server（连接+枚举工具）的超时（秒）
+MCP_CONNECT_TIMEOUT: int = _int("MCP_CONNECT_TIMEOUT", 15)
+
+# ---- WebSocket 来源校验 ----
+# 允许连接 /ws 的浏览器 Origin 白名单（逗号分隔，精确匹配，如 http://localhost:8080）。
+# 留空 = 默认仅放行 localhost / 127.0.0.1 来源（任意端口）；非浏览器客户端（无 Origin 头）不受限。
+WS_ALLOWED_ORIGINS: str = _get("WS_ALLOWED_ORIGINS", "")
 
 # ---- 低延迟优化（参考 speech-to-speech；每项独立开关，可回滚）----
 # 端到端延迟埋点：每轮首包下发 {total_ms, tts_first_ms, llm_ttft_ms} 到前端，量化每次改动收益
@@ -113,5 +122,20 @@ ENABLE_COMMA_SPLIT: bool = _bool("ENABLE_COMMA_SPLIT", True)
 SENTENCE_SPLIT_MAX_LEN: int = _int("SENTENCE_SPLIT_MAX_LEN", 12)
 # 前端 VAD 驱动 turn-end：用 onSpeechEnd 提前触发（替代等 STT 句末 final 800ms），首响路径最大优化
 ENABLE_VAD_TURN_END: bool = _bool("ENABLE_VAD_TURN_END", True)
+# speech_end 快路径 partial 追平：VAD 判停（~160ms 静音）早于 STT 出字完成，此刻 partial 可能
+# 缺尾词；短暂等 partial 稳定再开轮，防尾词截断（false=立即开轮最快）
+ENABLE_SPEECH_END_SETTLE: bool = _bool("ENABLE_SPEECH_END_SETTLE", True)
+# 追平等待总上限（ms）：超过即用当前 partial 开轮，不再等
+SPEECH_END_SETTLE_MS: int = _int("SPEECH_END_SETTLE_MS", 250)
+# partial 稳定判定阈值（ms）：距最近一次 partial 更新不足此值视为仍在出字
+SPEECH_END_SETTLE_STABLE_MS: int = _int("SPEECH_END_SETTLE_STABLE_MS", 120)
+# turn-end 去重窗口（ms）：speech_end 已用 partial 开轮后，仅此窗口内且文本相似的
+# STT final 视为同源延迟副本丢弃；窗口外或内容不同的是新用户输入（thinking 期开新轮
+# 打断旧轮、speaking 期走 barge-in），不再整个轮次期静默吞掉所有输入
+TURN_END_DEDUP_WINDOW_MS: int = _int("TURN_END_DEDUP_WINDOW_MS", 1500)
+# 首段喂 TTS 短阈值（字）：每轮首个 TTS 段不等标点/长度兜底，攒够即喂抢首包；0=禁用
+FIRST_FLUSH_LEN: int = _int("FIRST_FLUSH_LEN", 5)
+# TTS 预连接：worker 启动即建 WS 握手（与 LLM 首 token 并行），首句合成跳过建连
+ENABLE_TTS_PRECONNECT: bool = _bool("ENABLE_TTS_PRECONNECT", True)
 # 前端本地 barge-in：speaking 期 VAD 检测到开口即本地停播 + 上行 cancel（false 回退纯服务端）
 ENABLE_LOCAL_BARGE_IN: bool = _bool("ENABLE_LOCAL_BARGE_IN", True)

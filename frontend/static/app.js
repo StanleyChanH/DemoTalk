@@ -26,6 +26,8 @@ let workletNode = null;
 let playCtx = null;
 let ttsSampleRate = 24000; // 由后端 tts_format 消息告知
 let curState = "idle"; // 当前会话状态（由后端 state 消息同步），供 VAD 回调判断 barge-in / speech_end
+let startErrorHint = null; // 启动失败的处置建议：onclose 据此保留指引，而非覆盖为「连接已断开」
+let cleanClose = false;    // 主动收尾（点结束/说再见/空闲超时）标志：onclose 据此区分异常断开
 
 // ---- 视觉（摄像头预览 / 闪光 / 拍照参数）----
 const videoEl = $("#camView");
@@ -42,6 +44,7 @@ const vadIndicatorEl = $("#vadIndicator");
 
 // 播放调度
 let nextStart = 0;
+const PLAY_LEAD_MS = 50; // 欠载恢复后为下一块加的前瞻缓冲（ms）：只在欠载钳位时追加，不延后首块，给后续块留到达窗口
 let sources = [];
 let endingByVoice = false;
 
@@ -146,9 +149,9 @@ registerProcessor("mic-pcm", MicPcm);
 const WORKLET_URL = URL.createObjectURL(new Blob([WORKLET_CODE], { type: "application/javascript" }));
 
 // ---- 状态显示 ----
-function setConn(state) {
-  connPill.textContent = state ? "已连接" : "未连接";
-  connPill.className = "pill " + (state ? "pill-live" : "pill-off");
+function setConn(state, neutral = false) {
+  connPill.textContent = state ? "已连接" : neutral ? "已结束" : "未连接";
+  connPill.className = "pill " + (state ? "pill-live" : neutral ? "pill-muted" : "pill-off");
 }
 function setState(state) {
   curState = state || "idle";
@@ -160,6 +163,14 @@ function setHint(text) {
 }
 
 // ---- 气泡 ----
+function toolLabel(name) {
+  // 工具名 → 进度提示文案；MCP 工具通常带 mcp_ 前缀（如 mcp_howtocook_search）
+  if (name === "take_photo") return "正在拍照…";
+  if (name === "end_conversation") return "正在结束对话…";
+  const friendly = String(name || "工具").replace(/^mcp_/, "").replace(/_/g, " ");
+  return "正在调用工具 " + friendly + "…";
+}
+
 function addBubble(role, text = "") {
   // 移除欢迎语
   const welcome = $("#welcome");
@@ -184,6 +195,28 @@ function addError(text) {
   const el = document.createElement("div");
   el.className = "msg error";
   el.textContent = text;
+  transcriptEl.appendChild(el);
+  transcriptEl.scrollTop = transcriptEl.scrollHeight;
+}
+
+// 异常断开时的重连入口：按钮点击即用户手势，满足 getUserMedia / AudioContext.resume 的手势要求
+function addReconnectBubble() {
+  // 同屏最多一个重连气泡
+  if (document.querySelector(".msg.reconnect")) return;
+  const el = document.createElement("div");
+  el.className = "msg error reconnect";
+  const text = document.createElement("span");
+  text.textContent = "连接异常断开（重新开始不会保留之前的对话记忆）";
+  const btn = document.createElement("button");
+  btn.className = "reconnect-btn";
+  btn.type = "button";
+  btn.textContent = "重新连接";
+  btn.addEventListener("click", () => {
+    el.remove();
+    startSession();
+  });
+  el.appendChild(text);
+  el.appendChild(btn);
   transcriptEl.appendChild(el);
   transcriptEl.scrollTop = transcriptEl.scrollHeight;
 }
@@ -239,7 +272,7 @@ function playPcm(arrayBuffer) {
   node.buffer = buf;
   node.connect(ctx.destination);
   const now = ctx.currentTime;
-  if (nextStart < now) nextStart = now;
+  if (nextStart < now) nextStart = now + (sources.length ? PLAY_LEAD_MS / 1000 : 0); // 欠载恢复：队列非空才加前瞻防连续贴播；首块不加不延后
   try {
     node.start(nextStart);
   } catch (e) {
@@ -269,6 +302,10 @@ function connect() {
   // 未注入则回退同源 /ws（兼容本地同源调试）。
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const wsUrl = window.DEMOTALK_WS_URL || `${proto}://${location.host}/ws`;
+  // https 页面禁止降级 ws://（浏览器会拦混合内容，这里给出可读引导而不是裸失败）
+  if (location.protocol === "https:" && wsUrl.startsWith("ws://")) {
+    throw new Error("当前页面为 https，但 DEMOTALK_WS_URL 指向 ws://（混合内容会被浏览器拦截），请改为 wss:// 地址");
+  }
   ws = new WebSocket(wsUrl);
   ws.binaryType = "arraybuffer";
 
@@ -287,7 +324,7 @@ function connect() {
     handleEvent(obj);
   };
   ws.onclose = () => {
-    setConn(false);
+    setConn(false, cleanClose);
     endingByVoice = false;  // 连接关闭：清除语音结束标志，防跨会话泄漏
     suppressPartial = false;  // 连接关闭：清除 partial 抑制标志，防跨会话泄漏
     setState("idle");
@@ -295,7 +332,15 @@ function connect() {
     stopPlayback();
     btnStart.disabled = false;
     btnStop.disabled = true;
-    setHint("连接已断开");
+    if (cleanClose) {
+      // 主动收尾（点结束 / 说再见 / 空闲超时）：中性文案，不用红色错误样式
+      setHint("对话已结束，点击「开始对话」继续");
+    } else {
+      // 启动失败路径保留 describeStartError 的处置建议（否则几毫秒内被覆盖，用户无从自救）；
+      // 运行中异常断开给一键重连入口
+      setHint(startErrorHint || "连接已断开");
+      if (!startErrorHint) addReconnectBubble();
+    }
   };
   ws.onerror = () => { setHint("连接出错"); };
 }
@@ -474,7 +519,11 @@ function handleEvent(obj) {
       addBubble("user", obj.text || "");
       break;
     case "delta":
-      if (!asstEl) startAssistantBubble();
+      if (!asstEl) {
+        startAssistantBubble();
+        setHint(""); // 新回复开始：清除「正在调用工具…」等一次性提示。仅首个 delta 清一次——
+                     // latency_metric 的「首响」在首块音频时才显示，后续 delta 不再触碰 hint
+      }
       asstBuffer += obj.text || "";
       if (!twRAF) twRAF = requestAnimationFrame(twTick);
       break;
@@ -509,7 +558,9 @@ function handleEvent(obj) {
       handleTakePhoto(obj.call_id);
       break;
     case "tool_running":
-      if (obj.tool === "take_photo") setHint("正在拍照…");
+      // 后端对每个工具（含 MCP）都下发 tool_running：给用户进度反馈，
+      // 避免工具执行期（MCP 单次最长 15s）只有「思考中」死寂
+      setHint(toolLabel(obj.tool));
       break;
   }
 }
@@ -529,6 +580,7 @@ async function startAVFallback(stream) {
 }
 
 async function startAV() {
+  // 阶段一：麦克风（核心能力，失败则整体失败并按 audio 语境报错）
   micStream = await navigator.mediaDevices.getUserMedia({
     audio: {
       channelCount: 1,
@@ -537,13 +589,21 @@ async function startAV() {
       noiseSuppression: true,
       autoGainControl: true,
     },
-    video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
   });
-  // 视频预览（不变）
-  camStream = micStream;
-  videoEl.srcObject = micStream;
-  videoEl.classList.remove("hidden");
-  await videoEl.play().catch(() => {});
+  // 阶段二：摄像头（视觉增强，失败只降级纯语音——不挡纯语音用户使用）
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
+    });
+    videoEl.srcObject = camStream;
+    videoEl.classList.remove("hidden");
+    await videoEl.play().catch(() => {});
+  } catch (e) {
+    camStream = null; // 降级：take_photo 请求会回 photo_error，模型可向用户解释
+    console.warn("摄像头不可用，已降级纯语音模式", e);
+    const sub = document.querySelector(".cam-wait-sub");
+    if (sub) sub.textContent = "摄像头不可用，已切换纯语音模式";
+  }
   // 音频链路：优先 VAD 门控；初始化失败回退 MicPcm 直传
   try {
     setHint("VAD 加载中…");
@@ -567,6 +627,7 @@ function stopAV() {
   try { if (workletNode) workletNode.disconnect(); } catch (e) {}
   try { if (micCtx) micCtx.close(); } catch (e) {}
   if (micStream) micStream.getTracks().forEach((t) => t.stop());
+  if (camStream) camStream.getTracks().forEach((t) => t.stop());
   videoEl.srcObject = null;
   videoEl.classList.add("hidden");
   workletNode = null;
@@ -619,7 +680,14 @@ function describeStartError(e) {
 }
 
 async function startSession() {
+  // 重入守卫：已有存活/连接中的 WS 时不重复启动（防旧重连气泡/快速双击导致双连接、双 VAD 帧流）
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  document.querySelector(".msg.reconnect")?.remove(); // 清掉上一场的重连气泡残留
   btnStart.disabled = true;
+  // 用户手势内预建并 resume 播放上下文，避免首块播放前才冷启动
+  ensurePlayCtx();
+  startErrorHint = null;  // 新一次启动：清掉上次的失败指引
+  cleanClose = false;  // 新一次启动：清除上次的主动收尾标志
   setHint("");
   endingByVoice = false;  // 新会话开始：清除上次语音结束的遗留标志
   suppressPartial = false;  // 新会话开始：清除 partial 抑制的遗留标志
@@ -635,10 +703,17 @@ async function startSession() {
       ws.addEventListener("error", onErr);
     });
     await startAV();
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      // startAV 期间（权限对话框长时间挂起时）连接已断：释放已拿到的设备，走统一失败路径
+      stopAV();
+      throw new Error("连接失败");
+    }
+    startErrorHint = null;  // 启动成功：后续断连走默认文案（防正常结束时残留启动失败提示）
     btnStop.disabled = false;
   } catch (e) {
     const info = describeStartError(e);
     addError(info.title);
+    startErrorHint = info.hint;  // 供 onclose 保留指引（close 事件晚于本 catch 到达）
     setHint(info.hint);
     btnStart.disabled = false;
     try { if (ws) ws.close(); } catch (er) {}
@@ -646,6 +721,7 @@ async function startSession() {
 }
 
 function stopSession() {
+  cleanClose = true;  // 主动收尾：onclose 用中性文案而非红色「未连接」
   try { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "stop" })); } catch (e) {}
   try { if (ws) ws.close(); } catch (e) {}
 }
@@ -653,7 +729,7 @@ function stopSession() {
 btnStart.addEventListener("click", startSession);
 btnStop.addEventListener("click", stopSession);
 
-setConn(false);
+setConn(false, true); // 未连接（中性灰，与页面初始态一致——尚未尝试不该是红色告警）
 setState("idle");
 
 // ---- 设置面板交互 ----

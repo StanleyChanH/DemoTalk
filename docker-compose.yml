@@ -4,6 +4,8 @@
 #   1) cp .env.example .env  并填入 DASHSCOPE_API_KEY=sk-xxxx
 #   2) docker compose up --build -d      （首次或改代码加 --build）
 #   3) 浏览器打开 http://<宿主IP>:${FRONTEND_PORT:-8080}（本机即 http://localhost:8080）
+#   4) （可选）cp backend/mcp.json.example backend/mcp.json 填入真实 MCP 端点，
+#      并放开下方 backend 的 volumes 注释将其挂载进容器
 #
 # 分离启动（两服务互相独立，无 depends_on）：
 #   docker compose up backend            # 仅后端（:8000，可被任意 WS 客户端/selftest 连）
@@ -12,7 +14,7 @@
 # 常用：
 #   docker compose logs -f
 #   docker compose down
-#   docker compose restart
+#   docker compose up -d      # 改完 .env 用这个重建生效（restart 不会重读 .env）
 
 services:
   backend:
@@ -21,8 +23,10 @@ services:
     container_name: demotalk-backend
     restart: unless-stopped
     # 宿主端口跟随 .env 的 BACKEND_PORT（默认 8000）；容器内恒定监听 8000
+    # 默认仅绑定 127.0.0.1（后端无鉴权且消耗付费 API 配额，避免局域网任意客户端直连）；
+    # 局域网/生产部署需显式改为 "${BACKEND_PORT:-8000}:8000"（全部接口）并自行加 TLS+鉴权反代
     ports:
-      - "${BACKEND_PORT:-8000}:8000"
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     env_file:
       - .env
     environment:
@@ -34,7 +38,7 @@ services:
       timeout: 3s
       start_period: 15s
       retries: 3
-    # （可选）用宿主自定义 MCP 配置覆盖镜像内置 mcp.json：
+    # （可选）把真实 mcp.json（含私有端点 URL，不入库不入镜像）挂载注入；模板见 backend/mcp.json.example
     #   volumes:
     #     - ./backend/mcp.json:/app/mcp.json:ro
 
@@ -44,6 +48,7 @@ services:
     container_name: demotalk-frontend
     restart: unless-stopped
     # 宿主端口跟随 .env 的 FRONTEND_PORT（默认 8080）；容器内恒定 80
+    # 静态文件无秘密，默认监听全部接口（局域网需可访问前端页面）；若需限制访问可同样加 127.0.0.1 前缀
     ports:
       - "${FRONTEND_PORT:-8080}:80"
     environment:
